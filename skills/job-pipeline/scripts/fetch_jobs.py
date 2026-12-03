@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import urllib.error
+import zlib
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -305,8 +306,59 @@ class RateLimiter:
 # Requests per second per provider. Greenhouse returns HTTP 429 when sustained load passes
 # roughly 15/s, so it is paced well under that.
 PROVIDER_RATE = {"greenhouse": 8, "lever": 20, "ashby": 25}
+DORMANT_DAYS = 7           # a board whose newest posting is older than this is "dormant"
+DORMANT_RECHECK_HOURS = 12  # dormant boards are fetched about this often (jittered 0.5x-1.5x)
+
+
+def provider_of(url):
+    return "greenhouse" if "greenhouse" in url else "lever" if "lever.co" in url else "ashby"
+
+
+def is_dormant(entry, now, dormant_days=DORMANT_DAYS, recheck_hours=DORMANT_RECHECK_HOURS, key=""):
+    """True when the board has no recent postings (or none at all) and was checked recently.
+    With a `key`, the recheck interval is jittered between 0.5x and 1.5x so dormant boards do not
+    all come due in the same scan."""
+    if not entry or not entry.get("last_check"):
+        return False
+    last = parse_dt(entry["last_check"])
+    if last is None:
+        return False
+    if key:
+        recheck_hours = recheck_hours * (0.5 + (zlib.crc32(key.encode()) % 100) / 100.0)
+    if now - last >= timedelta(hours=recheck_hours):
+        return False
+    newest = parse_dt(entry.get("newest"))
+    return newest is None or now - newest > timedelta(days=dormant_days)
+
+
+def err_label(exc):
+    if isinstance(exc, urllib.error.HTTPError):
+        return "http%d" % exc.code
+    return type(exc).__name__
+
+
+class RateLimiter:
+    """Spaces calls at most `rate` per second across threads (a steady pace, not bursts)."""
+
+    def __init__(self, rate, clock=time.monotonic, sleep=time.sleep):
+        self.interval, self.clock, self.sleep = 1.0 / rate, clock, sleep
+        self.next = 0.0
+        self.lock = threading.Lock()
+
+    def acquire(self):
+        with self.lock:
+            now = self.clock()
+            slot = max(now, self.next)
+            self.next = slot + self.interval
+        if slot > now:
+            self.sleep(slot - now)
+
+
+# Requests per second per provider. Greenhouse returns HTTP 429 when sustained load passes
+# roughly 15/s, so it is paced well under that.
+PROVIDER_RATE = {"greenhouse": 8, "lever": 20, "ashby": 25}
 DORMANT_DAYS = 14          # a board whose newest posting is older than this is "dormant"
-DORMANT_RECHECK_HOURS = 24  # dormant boards are fetched this often instead of every scan
+DORMANT_RECHECK_HOURS = 12  # dormant boards are fetched about this often (jittered 0.5x-1.5x)
 
 
 def provider_of(url):
@@ -361,7 +413,7 @@ def collect(cfg, workers=24, fetcher=http_json, now=None, log=sys.stderr, limite
         entry = state.get(key)
         if should_skip(entry, now):
             return key, [], "skipped", None
-        if is_dormant(entry, now, cfg.get("dormant_days", DORMANT_DAYS)):
+        if is_dormant(entry, now, cfg.get("dormant_days", DORMANT_DAYS), key=key):
             return key, [], "dormant", None
         meta = {}
         try:

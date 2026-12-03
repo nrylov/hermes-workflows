@@ -156,12 +156,21 @@ class PacingTests(unittest.TestCase):
         old = (NOW - timedelta(days=40)).isoformat()
         recent = (NOW - timedelta(days=2)).isoformat()
         checked = (NOW - timedelta(hours=3)).isoformat()
-        stale_check = (NOW - timedelta(hours=30)).isoformat()
+        stale_check = (NOW - timedelta(hours=30)).isoformat()  # past even the longest jittered interval (18h)
         self.assertTrue(fj.is_dormant({"newest": old, "last_check": checked}, NOW))
         self.assertFalse(fj.is_dormant({"newest": old, "last_check": stale_check}, NOW))  # due for recheck
         self.assertFalse(fj.is_dormant({"newest": recent, "last_check": checked}, NOW))
-        self.assertFalse(fj.is_dormant({"newest": None, "last_check": checked}, NOW))
+        self.assertTrue(fj.is_dormant({"newest": None, "last_check": checked}, NOW))  # empty board
+        self.assertFalse(fj.is_dormant({"newest": None, "last_check": stale_check}, NOW))
         self.assertFalse(fj.is_dormant(None, NOW))
+
+    def test_recheck_interval_is_jittered_per_board(self):
+        old = (NOW - timedelta(days=40)).isoformat()
+        e = {"newest": old, "last_check": (NOW - timedelta(hours=9)).isoformat()}  # 12h default
+        due = [fj.is_dormant(e, NOW, key="ashby:b%d" % i) is False for i in range(200)]
+        self.assertTrue(0 < sum(due) < 200)  # some boards due at 9h (factor<0.75), some not
+        e2 = {"newest": old, "last_check": (NOW - timedelta(hours=1)).isoformat()}
+        self.assertTrue(all(fj.is_dormant(e2, NOW, key="ashby:b%d" % i) for i in range(200)))
 
     def test_fetch_company_reports_newest_posting(self):
         raw = {"jobs": [{"id": "a", "title": "x", "location": "Remote", "isListed": True, "publishedAt": "2026-10-01T00:00:00Z"},
