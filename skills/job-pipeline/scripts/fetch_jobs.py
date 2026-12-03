@@ -8,6 +8,7 @@ import argparse
 import csv
 import html
 import json
+import random
 import re
 import sys
 import threading
@@ -20,10 +21,27 @@ from datetime import datetime, timedelta, timezone
 UA = "hermes-workflows-job-pipeline/0.2"
 
 
-def http_json(url, timeout=25):
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.load(r)
+RETRY_STATUS = (429, 500, 502, 503, 504)
+
+
+def http_json(url, timeout=25, retries=3, opener=urllib.request.urlopen, sleep=time.sleep):
+    """GET JSON. Retries rate limits (429), 5xx and network errors with backoff, honouring
+    Retry-After. 404 and other client errors raise immediately (the board is gone)."""
+    for attempt in range(retries + 1):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            with opener(req, timeout=timeout) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code not in RETRY_STATUS or attempt == retries:
+                raise
+            ra = (e.headers.get("Retry-After") if e.headers else None) or ""
+            delay = float(ra) if ra.replace(".", "", 1).isdigit() else 2 ** attempt + random.random()
+            sleep(min(delay, 30))
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
+            if attempt == retries:
+                raise
+            sleep(2 ** attempt + random.random())
 
 
 class PacedFetcher:
@@ -241,25 +259,63 @@ def tracked_ids(path):
         return set()
 
 
-def collect(cfg, workers=8, fetcher=None, now=None, log=sys.stderr):
-    if fetcher is None:
-        fetcher = PacedFetcher(
-            requests_per_second=cfg.get("requests_per_second", 20),
-            max_retries=cfg.get("max_retries", 3),
-        )
+# Greenhouse rate-limits bursts (HTTP 429), so it gets fewer simultaneous boards than the others.
+PROVIDER_WORKERS = {"greenhouse": 6, "lever": 12, "ashby": 16}
+DEAD_AFTER_MISSES = 3      # consecutive 404s before a board is skipped
+RECHECK_DAYS = 7           # skipped boards are retried this often
+
+
+def is_dead(exc):
+    return isinstance(exc, urllib.error.HTTPError) and exc.code in (404, 410)
+
+
+def load_state(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def should_skip(entry, now):
+    if not entry or entry.get("misses", 0) < DEAD_AFTER_MISSES:
+        return False
+    last = parse_dt(entry.get("last_check"))
+    return bool(last and now - last < timedelta(days=RECHECK_DAYS))
+
+
+def collect(cfg, workers=24, fetcher=http_json, now=None, log=sys.stderr):
+    """Fetch every board. Dead boards (404 x3) are skipped and rechecked weekly; rate-limited or
+    timed-out boards are retried with backoff. Logs `boards dead=A transient=B skipped=C`."""
+    now = now or datetime.now(timezone.utc)
+    state_path = cfg.get("board_state_file")
+    state = load_state(state_path) if state_path else {}
+    limits = dict(PROVIDER_WORKERS, **cfg.get("provider_workers", {}))
+    sems = {k: threading.BoundedSemaphore(v) for k, v in limits.items()}
 
     def one(c):
+        key = "%s:%s" % (c["ats"], c["name"])
+        if should_skip(state.get(key), now):
+            return key, [], "skipped"
         try:
-            return fetch_company(c, cfg, fetcher=fetcher, now=now), None
+            with sems.get(c["ats"], sems["ashby"]):
+                return key, fetch_company(c, cfg, fetcher=fetcher, now=now), "ok"
         except Exception as exc:  # one broken board must not sink the run
-            return [], "%s/%s: %s" % (c.get("ats"), c.get("name"), exc)
+            return key, [], "dead" if is_dead(exc) else "transient"
 
-    found, errors = [], 0
+    found, counts = [], {"ok": 0, "dead": 0, "transient": 0, "skipped": 0}
     with ThreadPoolExecutor(max_workers=workers) as ex:
-        for jobs, err in ex.map(one, load_companies(cfg)):
+        for key, jobs, kind in ex.map(one, load_companies(cfg)):
             found.extend(jobs)
-            errors += bool(err)
-    print("boards failed: %d" % errors, file=log)
+            counts[kind] += 1
+            if kind == "ok":
+                state.pop(key, None)
+            elif kind == "dead":
+                state[key] = {"misses": state.get(key, {}).get("misses", 0) + 1, "last_check": now.isoformat()}
+    if state_path:
+        with open(state_path, "w") as f:
+            json.dump(state, f)
+    print("boards dead=%d transient=%d skipped=%d" % (counts["dead"], counts["transient"], counts["skipped"]), file=log)
     return found
 
 

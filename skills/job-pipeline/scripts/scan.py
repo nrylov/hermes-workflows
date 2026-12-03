@@ -2,7 +2,9 @@
 """One scan: fetch all boards, store new postings in the database, print a one-line summary.
 
 Designed as a cron pre-run script. The summary tells the agent whether anything needs scoring:
-  NEW: 3 | UNSCORED: 3 | boards failed: 39
+  NEW: 3 | UNSCORED: 3 | boards: dead=180 transient=2 skipped=150 | enriched via Jina: 0
+Dead boards (404) are normal and are skipped after 3 misses; only a large `transient` count
+means rate limiting or an outage.
 Exit code is non-zero only when the fetch itself fails (all boards erroring).
 """
 import argparse
@@ -30,7 +32,7 @@ def scan(cfg, con, collect=fetch_jobs.collect, reader=jina.read_url):
     key = jina.load_key(cfg.get("jina_key_file"))
     enriched = enrich.enrich(con, cfg, key, reader=reader)[0] if (key and inserted) else 0
     unscored = con.execute("SELECT COUNT(*) FROM jobs WHERE score IS NULL").fetchone()[0]
-    failed = log.getvalue().strip().replace("boards failed: ", "")
+    failed = log.getvalue().strip().replace("boards ", "")
     return inserted, unscored, failed, enriched
 
 
@@ -43,7 +45,7 @@ def main(argv=None):
         cfg = json.load(f)
     con = jobdb.connect(a.db)
     inserted, unscored, failed, enriched = scan(cfg, con)
-    print("NEW: %d | UNSCORED: %d | boards failed: %s | enriched via Jina: %d" % (inserted, unscored, failed or "0", enriched))
+    print("NEW: %d | UNSCORED: %d | boards: %s | enriched via Jina: %d" % (inserted, unscored, failed or "n/a", enriched))
     return 0
 
 

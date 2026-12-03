@@ -95,11 +95,11 @@ class JobDbTests(unittest.TestCase):
         found = [job("a"), job("b", description="x" * 5000)]
 
         def fake_collect(cfg, log=None):
-            print("boards failed: 3", file=log)
+            print("boards dead=3 transient=0 skipped=1", file=log)
             return found
 
         n, unscored, failed, enriched = scan.scan({"description_chars": 100}, self.con, collect=fake_collect)
-        self.assertEqual((n, unscored, failed, enriched), (1, 2, "3", 0))
+        self.assertEqual((n, unscored, failed, enriched), (1, 2, "dead=3 transient=0 skipped=1", 0))
         row = self.con.execute("SELECT description FROM jobs WHERE id='b'").fetchone()
         self.assertEqual(len(row[0]), 100)
 
