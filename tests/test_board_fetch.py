@@ -160,8 +160,10 @@ class PacingTests(unittest.TestCase):
         self.assertTrue(fj.is_dormant({"newest": old, "last_check": checked}, NOW))
         self.assertFalse(fj.is_dormant({"newest": old, "last_check": stale_check}, NOW))  # due for recheck
         self.assertFalse(fj.is_dormant({"newest": recent, "last_check": checked}, NOW))
-        self.assertTrue(fj.is_dormant({"newest": None, "last_check": checked}, NOW))  # empty board
-        self.assertFalse(fj.is_dormant({"newest": None, "last_check": stale_check}, NOW))
+        self.assertTrue(fj.is_dormant({"newest": None, "count": 0, "last_check": checked}, NOW))  # empty board
+        self.assertFalse(fj.is_dormant({"newest": None, "count": 5, "last_check": checked}, NOW))  # undated postings
+        self.assertFalse(fj.is_dormant({"newest": None, "count": 0, "last_check": stale_check}, NOW))
+        self.assertFalse(fj.is_dormant({"misses": 1, "last_check": checked}, NOW))  # failing boards are retried
         self.assertFalse(fj.is_dormant(None, NOW))
 
     def test_recheck_interval_is_jittered_per_board(self):

@@ -223,7 +223,7 @@ def fetch_company(c, cfg, fetcher=http_json, now=None, meta=None):
         stubs = [norm_greenhouse(name, j) for j in raw]
         if meta is not None:
             nw = newest_posted(stubs)
-            meta["newest"] = nw.isoformat() if nw else None
+            meta["newest"], meta["count"] = (nw.isoformat() if nw else None), len(stubs)
         for j, stub in zip(raw, stubs):
             cls = cheap_ok(stub, cfg, now)
             if cls:  # the list view has no description: fetch detail only for survivors
@@ -244,7 +244,7 @@ def fetch_company(c, cfg, fetcher=http_json, now=None, meta=None):
     normed = [norm(name, j) for j in raw]
     if meta is not None:
         nw = newest_posted(normed)
-        meta["newest"] = nw.isoformat() if nw else None
+        meta["newest"], meta["count"] = (nw.isoformat() if nw else None), len(normed)
     for n in normed:
         cls = cheap_ok(n, cfg, now)
         if cls and accept(n, cls, cfg):
@@ -318,8 +318,8 @@ def is_dormant(entry, now, dormant_days=DORMANT_DAYS, recheck_hours=DORMANT_RECH
     """True when the board has no recent postings (or none at all) and was checked recently.
     With a `key`, the recheck interval is jittered between 0.5x and 1.5x so dormant boards do not
     all come due in the same scan."""
-    if not entry or not entry.get("last_check"):
-        return False
+    if not entry or not entry.get("last_check") or entry.get("misses"):
+        return False  # unknown, or a failing board that must keep being retried
     last = parse_dt(entry["last_check"])
     if last is None:
         return False
@@ -328,50 +328,9 @@ def is_dormant(entry, now, dormant_days=DORMANT_DAYS, recheck_hours=DORMANT_RECH
     if now - last >= timedelta(hours=recheck_hours):
         return False
     newest = parse_dt(entry.get("newest"))
-    return newest is None or now - newest > timedelta(days=dormant_days)
-
-
-def err_label(exc):
-    if isinstance(exc, urllib.error.HTTPError):
-        return "http%d" % exc.code
-    return type(exc).__name__
-
-
-class RateLimiter:
-    """Spaces calls at most `rate` per second across threads (a steady pace, not bursts)."""
-
-    def __init__(self, rate, clock=time.monotonic, sleep=time.sleep):
-        self.interval, self.clock, self.sleep = 1.0 / rate, clock, sleep
-        self.next = 0.0
-        self.lock = threading.Lock()
-
-    def acquire(self):
-        with self.lock:
-            now = self.clock()
-            slot = max(now, self.next)
-            self.next = slot + self.interval
-        if slot > now:
-            self.sleep(slot - now)
-
-
-# Requests per second per provider. Greenhouse returns HTTP 429 when sustained load passes
-# roughly 15/s, so it is paced well under that.
-PROVIDER_RATE = {"greenhouse": 8, "lever": 20, "ashby": 25}
-DORMANT_DAYS = 14          # a board whose newest posting is older than this is "dormant"
-DORMANT_RECHECK_HOURS = 12  # dormant boards are fetched about this often (jittered 0.5x-1.5x)
-
-
-def provider_of(url):
-    return "greenhouse" if "greenhouse" in url else "lever" if "lever.co" in url else "ashby"
-
-
-def is_dormant(entry, now, dormant_days=DORMANT_DAYS, recheck_hours=DORMANT_RECHECK_HOURS):
-    """True when the board's newest posting is old and it was checked recently."""
-    if not entry or not entry.get("newest"):
-        return False
-    newest, last = parse_dt(entry["newest"]), parse_dt(entry.get("last_check"))
-    return bool(newest and last and now - newest > timedelta(days=dormant_days)
-                and now - last < timedelta(hours=recheck_hours))
+    if newest is None:
+        return entry.get("count", 1) == 0  # an empty board is dormant; one with undated postings is not
+    return now - newest > timedelta(days=dormant_days)
 
 
 def is_dead(exc):
@@ -431,7 +390,8 @@ def collect(cfg, workers=24, fetcher=http_json, now=None, log=sys.stderr, limite
             found.extend(jobs)
             counts[kind] += 1
             if kind == "ok":
-                state[key] = {"newest": (meta or {}).get("newest"), "last_check": now.isoformat()}
+                state[key] = {"newest": (meta or {}).get("newest"), "count": (meta or {}).get("count", 1),
+                              "last_check": now.isoformat()}
             elif kind == "dead":
                 state[key] = {"misses": state.get(key, {}).get("misses", 0) + 1, "last_check": now.isoformat()}
     if state_path:
