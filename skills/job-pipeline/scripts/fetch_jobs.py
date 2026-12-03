@@ -203,15 +203,28 @@ def accept(job, cls, cfg):
 
 # ---- fetching ---------------------------------------------------------------------------
 
-def fetch_company(c, cfg, fetcher=http_json, now=None):
-    """Return filtered, normalised jobs for one company entry {name, ats[, region]}."""
+def newest_posted(stubs):
+    """Latest posting date among normalised stubs (None if the board has no dated postings)."""
+    dates = [d for d in (parse_dt(x.get("posted")) for x in stubs) if d]
+    return max(dates) if dates else None
+
+
+def fetch_company(c, cfg, fetcher=http_json, now=None, meta=None):
+    """Return filtered, normalised jobs for one company entry {name, ats[, region]}.
+    `meta`, if given, receives {"newest": iso date of the board's newest posting} so callers can
+    learn which boards are dormant."""
     now = now or datetime.now(timezone.utc)
     name, ats = c["name"], c["ats"]
     out = []
     if ats == "greenhouse":
         base = "https://boards-api.greenhouse.io/v1/boards/%s/jobs" % name
-        for j in fetcher(base)["jobs"]:
-            cls = cheap_ok(norm_greenhouse(name, j), cfg, now)
+        raw = fetcher(base)["jobs"]
+        stubs = [norm_greenhouse(name, j) for j in raw]
+        if meta is not None:
+            nw = newest_posted(stubs)
+            meta["newest"] = nw.isoformat() if nw else None
+        for j, stub in zip(raw, stubs):
+            cls = cheap_ok(stub, cfg, now)
             if cls:  # the list view has no description: fetch detail only for survivors
                 full = norm_greenhouse(name, fetcher("%s/%s" % (base, j["id"])))
                 if accept(full, cls, cfg):
@@ -227,8 +240,11 @@ def fetch_company(c, cfg, fetcher=http_json, now=None):
                if j.get("isListed", True)]
     else:
         raise ValueError("unknown ats %r for %s" % (ats, name))
-    for j in raw:
-        n = norm(name, j)
+    normed = [norm(name, j) for j in raw]
+    if meta is not None:
+        nw = newest_posted(normed)
+        meta["newest"] = nw.isoformat() if nw else None
+    for n in normed:
         cls = cheap_ok(n, cfg, now)
         if cls and accept(n, cls, cfg):
             out.append(n)
@@ -259,10 +275,51 @@ def tracked_ids(path):
         return set()
 
 
-# Greenhouse rate-limits bursts (HTTP 429), so it gets fewer simultaneous boards than the others.
-PROVIDER_WORKERS = {"greenhouse": 6, "lever": 12, "ashby": 16}
 DEAD_AFTER_MISSES = 3      # consecutive 404s before a board is skipped
 RECHECK_DAYS = 7           # skipped boards are retried this often
+
+
+def err_label(exc):
+    if isinstance(exc, urllib.error.HTTPError):
+        return "http%d" % exc.code
+    return type(exc).__name__
+
+
+class RateLimiter:
+    """Spaces calls at most `rate` per second across threads (a steady pace, not bursts)."""
+
+    def __init__(self, rate, clock=time.monotonic, sleep=time.sleep):
+        self.interval, self.clock, self.sleep = 1.0 / rate, clock, sleep
+        self.next = 0.0
+        self.lock = threading.Lock()
+
+    def acquire(self):
+        with self.lock:
+            now = self.clock()
+            slot = max(now, self.next)
+            self.next = slot + self.interval
+        if slot > now:
+            self.sleep(slot - now)
+
+
+# Requests per second per provider. Greenhouse returns HTTP 429 when sustained load passes
+# roughly 15/s, so it is paced well under that.
+PROVIDER_RATE = {"greenhouse": 8, "lever": 20, "ashby": 25}
+DORMANT_DAYS = 14          # a board whose newest posting is older than this is "dormant"
+DORMANT_RECHECK_HOURS = 24  # dormant boards are fetched this often instead of every scan
+
+
+def provider_of(url):
+    return "greenhouse" if "greenhouse" in url else "lever" if "lever.co" in url else "ashby"
+
+
+def is_dormant(entry, now, dormant_days=DORMANT_DAYS, recheck_hours=DORMANT_RECHECK_HOURS):
+    """True when the board's newest posting is old and it was checked recently."""
+    if not entry or not entry.get("newest"):
+        return False
+    newest, last = parse_dt(entry["newest"]), parse_dt(entry.get("last_check"))
+    return bool(newest and last and now - newest > timedelta(days=dormant_days)
+                and now - last < timedelta(hours=recheck_hours))
 
 
 def is_dead(exc):
@@ -284,38 +341,53 @@ def should_skip(entry, now):
     return bool(last and now - last < timedelta(days=RECHECK_DAYS))
 
 
-def collect(cfg, workers=24, fetcher=http_json, now=None, log=sys.stderr):
-    """Fetch every board. Dead boards (404 x3) are skipped and rechecked weekly; rate-limited or
-    timed-out boards are retried with backoff. Logs `boards dead=A transient=B skipped=C`."""
+def collect(cfg, workers=24, fetcher=http_json, now=None, log=sys.stderr, limiters=None):
+    """Fetch every board, paced per provider. Dead boards (404 x3) are skipped and rechecked
+    weekly; dormant boards (no posting for DORMANT_DAYS) are fetched once a day; rate-limited or
+    timed-out boards are retried with backoff.
+    Logs `boards dead=A transient=B (labels) skipped=C dormant=D`."""
     now = now or datetime.now(timezone.utc)
     state_path = cfg.get("board_state_file")
     state = load_state(state_path) if state_path else {}
-    limits = dict(PROVIDER_WORKERS, **cfg.get("provider_workers", {}))
-    sems = {k: threading.BoundedSemaphore(v) for k, v in limits.items()}
+    rates = dict(PROVIDER_RATE, **cfg.get("provider_rate", {}))
+    limiters = limiters or {k: RateLimiter(v) for k, v in rates.items()}
+
+    def paced(url):
+        limiters[provider_of(url)].acquire()
+        return fetcher(url)
 
     def one(c):
         key = "%s:%s" % (c["ats"], c["name"])
-        if should_skip(state.get(key), now):
-            return key, [], "skipped"
+        entry = state.get(key)
+        if should_skip(entry, now):
+            return key, [], "skipped", None
+        if is_dormant(entry, now, cfg.get("dormant_days", DORMANT_DAYS)):
+            return key, [], "dormant", None
+        meta = {}
         try:
-            with sems.get(c["ats"], sems["ashby"]):
-                return key, fetch_company(c, cfg, fetcher=fetcher, now=now), "ok"
+            return key, fetch_company(c, cfg, fetcher=paced, now=now, meta=meta), "ok", meta
         except Exception as exc:  # one broken board must not sink the run
-            return key, [], "dead" if is_dead(exc) else "transient"
+            return key, [], ("dead" if is_dead(exc) else "transient", err_label(exc)), None
 
-    found, counts = [], {"ok": 0, "dead": 0, "transient": 0, "skipped": 0}
+    found, counts, labels = [], {"ok": 0, "dead": 0, "transient": 0, "skipped": 0, "dormant": 0}, {}
     with ThreadPoolExecutor(max_workers=workers) as ex:
-        for key, jobs, kind in ex.map(one, load_companies(cfg)):
+        for key, jobs, kind, meta in ex.map(one, load_companies(cfg)):
+            if isinstance(kind, tuple):
+                kind, label = kind
+                if kind == "transient":
+                    labels[label] = labels.get(label, 0) + 1
             found.extend(jobs)
             counts[kind] += 1
             if kind == "ok":
-                state.pop(key, None)
+                state[key] = {"newest": (meta or {}).get("newest"), "last_check": now.isoformat()}
             elif kind == "dead":
                 state[key] = {"misses": state.get(key, {}).get("misses", 0) + 1, "last_check": now.isoformat()}
     if state_path:
         with open(state_path, "w") as f:
             json.dump(state, f)
-    print("boards dead=%d transient=%d skipped=%d" % (counts["dead"], counts["transient"], counts["skipped"]), file=log)
+    detail = " (%s)" % ", ".join("%s:%d" % kv for kv in sorted(labels.items())) if labels else ""
+    print("boards dead=%d transient=%d%s skipped=%d dormant=%d"
+          % (counts["dead"], counts["transient"], detail, counts["skipped"], counts["dormant"]), file=log)
     return found
 
 
